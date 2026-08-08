@@ -1,0 +1,4 @@
+# One worker only: round state lives in memory, and multiple workers would
+# each hold their own copy (phones would see different rounds). Threads are
+# fine — the state is guarded by a lock.
+web: gunicorn --workers 1 --threads 8 --bind 0.0.0.0:$PORT server:app

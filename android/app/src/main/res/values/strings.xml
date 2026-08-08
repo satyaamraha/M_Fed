@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">M_Fed</string>
+    <string name="server_url_label">Server URL (laptop LAN IP)</string>
+    <string name="server_url_hint">http://192.168.1.100:8000</string>
+    <string name="device_id_label">Device ID (phoneA / phoneB)</string>
+    <string name="device_id_hint">phoneA</string>
+    <string name="run_round">Run federated round</string>
+    <string name="status">Status</string>
+    <string name="regen">Regen data</string>
+</resources>

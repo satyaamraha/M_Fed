@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Simple launcher icon: two "device" dots feeding a central node. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path
+        android:fillColor="#3F51B5"
+        android:pathData="M0,0h48v48h-48z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,10a5,5 0 1,0 0.001,0z" />
+    <path
+        android:fillColor="#FF9800"
+        android:pathData="M12,32a4,4 0 1,0 0.001,0z" />
+    <path
+        android:fillColor="#FF9800"
+        android:pathData="M36,32a4,4 0 1,0 0.001,0z" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2"
+        android:pathData="M22,18 L14,31 M26,18 L34,31" />
+</vector>

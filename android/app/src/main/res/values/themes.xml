@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.FedKNN" parent="Theme.AppCompat.DayNight.DarkActionBar">
+        <item name="colorPrimary">#3F51B5</item>
+        <item name="colorPrimaryDark">#303F9F</item>
+        <item name="colorAccent">#FF9800</item>
+    </style>
+</resources>
