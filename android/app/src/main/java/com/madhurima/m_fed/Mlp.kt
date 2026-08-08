@@ -5,32 +5,36 @@ import org.json.JSONObject
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
- * Tiny multilayer perceptron: 2 inputs -> 16 hidden (ReLU) -> 2 logits
- * (softmax + cross-entropy loss). Hand-written forward/backward, trained
- * with full-batch gradient descent — deterministic, no shuffling, no deps.
+ * Multilayer perceptron: 2 inputs -> H hidden (ReLU) -> 2 logits
+ * (softmax + cross-entropy). Hand-written forward/backward, trained with
+ * full-batch gradient descent — deterministic, no deps.
  *
- * The weights ARE the federated model: the server initializes them, each
- * phone trains them on private data, and the server averages the results.
- * Architecture must stay in sync with server.py and simulate_client.py.
+ * The ARCHITECTURE IS SERVER-DEFINED: H is whatever the size of the weight
+ * arrays the server hands out — the app never hardcodes it. Must stay
+ * behaviour-identical with server.py / simulate_client.py.
  */
 class Mlp(
-    private val w1: Array<DoubleArray>, // [2][16]
-    private val b1: DoubleArray,        // [16]
-    private val w2: Array<DoubleArray>, // [16][2]
+    private val w1: Array<DoubleArray>, // [2][H]
+    private val b1: DoubleArray,        // [H]
+    private val w2: Array<DoubleArray>, // [H][2]
     private val b2: DoubleArray,        // [2]
 ) {
+    private val nHidden = b1.size
 
     companion object {
         const val N_IN = 2
-        const val N_HIDDEN = 16
         const val N_OUT = 2
 
         /** Inputs live around (2,2)..(6,6); centre and scale them. */
         fun normalize(s: Sample) = doubleArrayOf((s.x - 4.0) / 2.0, (s.y - 4.0) / 2.0)
 
+        /** Shapes are read from the JSON itself — H is the server's choice. */
         fun fromJson(j: JSONObject): Mlp {
+            val hidden = j.getJSONArray("b1").length()
+
             fun matrix(key: String, rows: Int, cols: Int): Array<DoubleArray> {
                 val arr = j.getJSONArray(key)
                 require(arr.length() == rows) { "$key: expected $rows rows" }
@@ -48,8 +52,8 @@ class Mlp(
             }
 
             return Mlp(
-                matrix("W1", N_IN, N_HIDDEN), vector("b1", N_HIDDEN),
-                matrix("W2", N_HIDDEN, N_OUT), vector("b2", N_OUT),
+                matrix("W1", N_IN, hidden), vector("b1", hidden),
+                matrix("W2", hidden, N_OUT), vector("b2", N_OUT),
             )
         }
     }
@@ -62,16 +66,37 @@ class Mlp(
             .put("W2", matrix(w2)).put("b2", JSONArray(b2))
     }
 
-    /** Hidden activations for one normalized input. */
+    /** "|W1|=1.23 |b1|=0.45 |W2|=2.34 |b2|=0.01" — compact fingerprint. */
+    fun normLine(): String {
+        fun nm(m: Array<DoubleArray>) = sqrt(m.sumOf { r -> r.sumOf { it * it } })
+        fun nv(v: DoubleArray) = sqrt(v.sumOf { it * it })
+        return "|W1|=%.3f |b1|=%.3f |W2|=%.3f |b2|=%.3f"
+            .format(nm(w1), nv(b1), nm(w2), nv(b2))
+    }
+
+    /** Human-readable dump of every weight, for the app's log view. */
+    fun dump(): String {
+        fun row(r: DoubleArray) = r.joinToString(" ") { "%+.3f".format(it) }
+        return buildString {
+            append("W1 (2×$nHidden):\n")
+            w1.forEach { append("  ${row(it)}\n") }
+            append("b1: ${row(b1)}\n")
+            append("W2ᵀ ($nHidden×2, transposed to 2 rows):\n")
+            append("  ${row(DoubleArray(nHidden) { w2[it][0] })}\n")
+            append("  ${row(DoubleArray(nHidden) { w2[it][1] })}\n")
+            append("b2: ${row(b2)}")
+        }
+    }
+
     private fun hidden(x: DoubleArray): DoubleArray =
-        DoubleArray(N_HIDDEN) { h ->
+        DoubleArray(nHidden) { h ->
             max(0.0, x[0] * w1[0][h] + x[1] * w1[1][h] + b1[h])
         }
 
     private fun logits(h: DoubleArray): DoubleArray =
         DoubleArray(N_OUT) { o ->
             var z = b2[o]
-            for (i in 0 until N_HIDDEN) z += h[i] * w2[i][o]
+            for (i in 0 until nHidden) z += h[i] * w2[i][o]
             z
         }
 
@@ -96,18 +121,17 @@ class Mlp(
     } / data.size
 
     /**
-     * Full-batch gradient descent. Gradients of mean cross-entropy:
-     * dLogits = (softmax - onehot)/n, then standard backprop through the
-     * ReLU layer. Updates the weights in place.
+     * Full-batch gradient descent; epochs and lr COME FROM THE SERVER CONFIG.
+     * dLogits = (softmax - onehot)/n, standard backprop through the ReLU.
      */
     fun train(data: List<Sample>, epochs: Int, lr: Double) {
         val n = data.size
         val xs = data.map { normalize(it) }
 
         repeat(epochs) {
-            val gW1 = Array(N_IN) { DoubleArray(N_HIDDEN) }
-            val gB1 = DoubleArray(N_HIDDEN)
-            val gW2 = Array(N_HIDDEN) { DoubleArray(N_OUT) }
+            val gW1 = Array(N_IN) { DoubleArray(nHidden) }
+            val gB1 = DoubleArray(nHidden)
+            val gW2 = Array(nHidden) { DoubleArray(N_OUT) }
             val gB2 = DoubleArray(N_OUT)
 
             for (idx in 0 until n) {
@@ -118,12 +142,12 @@ class Mlp(
                 val dLogits = DoubleArray(N_OUT) { o ->
                     (p[o] - if (o == data[idx].label) 1.0 else 0.0) / n
                 }
-                for (i in 0 until N_HIDDEN) {
+                for (i in 0 until nHidden) {
                     for (o in 0 until N_OUT) gW2[i][o] += h[i] * dLogits[o]
                 }
                 for (o in 0 until N_OUT) gB2[o] += dLogits[o]
 
-                for (i in 0 until N_HIDDEN) {
+                for (i in 0 until nHidden) {
                     if (h[i] <= 0.0) continue // ReLU gate
                     var dH = 0.0
                     for (o in 0 until N_OUT) dH += dLogits[o] * w2[i][o]
@@ -133,9 +157,9 @@ class Mlp(
                 }
             }
 
-            for (i in 0 until N_IN) for (h in 0 until N_HIDDEN) w1[i][h] -= lr * gW1[i][h]
-            for (h in 0 until N_HIDDEN) b1[h] -= lr * gB1[h]
-            for (i in 0 until N_HIDDEN) for (o in 0 until N_OUT) w2[i][o] -= lr * gW2[i][o]
+            for (i in 0 until N_IN) for (h in 0 until nHidden) w1[i][h] -= lr * gW1[i][h]
+            for (h in 0 until nHidden) b1[h] -= lr * gB1[h]
+            for (i in 0 until nHidden) for (o in 0 until N_OUT) w2[i][o] -= lr * gW2[i][o]
             for (o in 0 until N_OUT) b2[o] -= lr * gB2[o]
         }
     }

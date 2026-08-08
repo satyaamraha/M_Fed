@@ -1,13 +1,10 @@
 """
-Simulated phone client, v2 — mirrors the Android app's neural-net logic so
-the server can be tested end-to-end without phones. (Datasets are IDENTICAL
-to the app's for the same device id; trained weights are near-identical —
-both sides use plain IEEE-754 doubles but libm exp/log may differ in the
-last bits, which is irrelevant for the demo.)
+Simulated device, v3 — mirrors the Android app so the server (and its
+admin dashboard) can be tested without phones. Fully server-configured:
+dataset recipe, hidden size, epochs and lr all come from /model.
 
 Usage:
   python3 simulate_client.py phoneA [http://127.0.0.1:8000] [rounds]
-  python3 simulate_client.py phoneB [http://127.0.0.1:8000] [rounds]
 """
 
 import json
@@ -16,18 +13,13 @@ import sys
 import time
 import urllib.request
 
-# Same local-training config as MainActivity.kt.
-LOCAL_EPOCHS = 200
-LEARNING_RATE = 0.3
-
-N_IN, N_HIDDEN, N_OUT = 2, 16, 2
+N_IN, N_OUT = 2, 2
 
 
-# ---------------------------------------------------------------- data ----
+# ---------------------------------------------------------------- prng ----
 class Prng:
     """Same hand-rolled PRNG as the app's DataGen.kt (Java Random's LCG +
-    basic Box-Muller), so Python and the phone generate IDENTICAL datasets
-    from the same device id."""
+    basic Box-Muller) — identical datasets for the same device id."""
 
     MASK = (1 << 48) - 1
 
@@ -48,7 +40,6 @@ class Prng:
 
 
 def java_string_hash(s):
-    """Kotlin/Java String.hashCode() — the app seeds its PRNG with this."""
     h = 0
     for ch in s:
         h = (31 * h + ord(ch)) & 0xFFFFFFFF
@@ -57,20 +48,37 @@ def java_string_hash(s):
     return h
 
 
-def make_private_data(device_id):
-    """Two 2-D Gaussian classes at (2,2) and (6,6); noise level and sample
-    count derive from the device id, so different phones get non-IID data."""
+# ---------------------------------------------------------------- data ----
+def make_private_data(device_id, dataset):
+    """Same recipes and PRNG draw order as DataGen.kt:
+    blobs: gauss,gauss   moons: nextDouble,gauss,gauss
+    xor: nextDouble,nextDouble,gauss,gauss"""
     h = abs(java_string_hash(device_id))
-    noise = 0.7 + (h % 100) / 100.0 * 1.5      # sd in [0.7, 2.2)
-    n = 60 + h % 80                            # 60..139 samples
+    noise = 0.7 + (h % 100) / 100.0 * 1.5
+    n = 60 + h % 80
     rng = Prng(h)
     data = []
     for i in range(n):
-        label = i % 2
-        cx, cy = (2.0, 2.0) if label == 0 else (6.0, 6.0)
-        x = cx + rng.gauss() * noise
-        y = cy + rng.gauss() * noise
-        data.append(((x, y), label))
+        if dataset == "moons":
+            label = i % 2
+            t = rng.next_double() * math.pi
+            if label == 0:
+                cx, cy = 3.0 + 2.4 * math.cos(t), 3.0 + 2.0 * math.sin(t)
+            else:
+                cx, cy = 5.0 - 2.4 * math.cos(t), 4.6 - 2.0 * math.sin(t)
+            data.append(((cx + rng.gauss() * noise * 0.35,
+                          cy + rng.gauss() * noise * 0.35), label))
+        elif dataset == "xor":
+            u = rng.next_double() * 2 - 1
+            v = rng.next_double() * 2 - 1
+            label = 1 if (u > 0) != (v > 0) else 0
+            data.append(((4.0 + 2.6 * u + rng.gauss() * noise * 0.25,
+                          4.0 + 2.6 * v + rng.gauss() * noise * 0.25), label))
+        else:  # blobs
+            label = i % 2
+            c = 2.0 if label == 0 else 6.0
+            data.append(((c + rng.gauss() * noise,
+                          c + rng.gauss() * noise), label))
     return data, noise
 
 
@@ -80,23 +88,30 @@ def normalize(p):
 
 
 class Mlp:
-    """2-16-2 MLP, full-batch GD — mirror of the app's Mlp.kt."""
+    """2-H-2 MLP, H read from the weights themselves — mirror of Mlp.kt."""
 
     def __init__(self, w):
         self.W1 = [row[:] for row in w["W1"]]
         self.b1 = w["b1"][:]
         self.W2 = [row[:] for row in w["W2"]]
         self.b2 = w["b2"][:]
+        self.H = len(self.b1)
 
     def to_dict(self):
         return {"W1": self.W1, "b1": self.b1, "W2": self.W2, "b2": self.b2}
 
+    def norm_line(self):
+        nm = lambda m: math.sqrt(sum(v * v for r in m for v in r))
+        nv = lambda v: math.sqrt(sum(x * x for x in v))
+        return (f"|W1|={nm(self.W1):.3f} |b1|={nv(self.b1):.3f} "
+                f"|W2|={nm(self.W2):.3f} |b2|={nv(self.b2):.3f}")
+
     def _hidden(self, x):
         return [max(0.0, x[0] * self.W1[0][h] + x[1] * self.W1[1][h] + self.b1[h])
-                for h in range(N_HIDDEN)]
+                for h in range(self.H)]
 
     def _logits(self, h):
-        return [self.b2[o] + sum(h[i] * self.W2[i][o] for i in range(N_HIDDEN))
+        return [self.b2[o] + sum(h[i] * self.W2[i][o] for i in range(self.H))
                 for o in range(N_OUT)]
 
     @staticmethod
@@ -117,9 +132,9 @@ class Mlp:
         n = len(data)
         xs = [normalize(p) for p, _ in data]
         for _ in range(epochs):
-            gW1 = [[0.0] * N_HIDDEN for _ in range(N_IN)]
-            gB1 = [0.0] * N_HIDDEN
-            gW2 = [[0.0] * N_OUT for _ in range(N_HIDDEN)]
+            gW1 = [[0.0] * self.H for _ in range(N_IN)]
+            gB1 = [0.0] * self.H
+            gW2 = [[0.0] * N_OUT for _ in range(self.H)]
             gB2 = [0.0] * N_OUT
 
             for idx, (_, label) in enumerate(data):
@@ -128,12 +143,12 @@ class Mlp:
                 p = self._softmax(self._logits(h))
                 d_logits = [(p[o] - (1.0 if o == label else 0.0)) / n
                             for o in range(N_OUT)]
-                for i in range(N_HIDDEN):
+                for i in range(self.H):
                     for o in range(N_OUT):
                         gW2[i][o] += h[i] * d_logits[o]
                 for o in range(N_OUT):
                     gB2[o] += d_logits[o]
-                for i in range(N_HIDDEN):
+                for i in range(self.H):
                     if h[i] <= 0.0:
                         continue  # ReLU gate
                     dh = sum(d_logits[o] * self.W2[i][o] for o in range(N_OUT))
@@ -142,11 +157,11 @@ class Mlp:
                     gB1[i] += dh
 
             for i in range(N_IN):
-                for h in range(N_HIDDEN):
+                for h in range(self.H):
                     self.W1[i][h] -= lr * gW1[i][h]
-            for h in range(N_HIDDEN):
+            for h in range(self.H):
                 self.b1[h] -= lr * gB1[h]
-            for i in range(N_HIDDEN):
+            for i in range(self.H):
                 for o in range(N_OUT):
                     self.W2[i][o] -= lr * gW2[i][o]
             for o in range(N_OUT):
@@ -165,40 +180,50 @@ def http_json(method, url, body=None):
         return e.code, json.loads(e.read())
 
 
-def run_round(base, device_id, data):
-    _, model = http_json("GET", f"{base}/model")
-    rnd = model["round"]
+def run_round(base, device_id):
+    status, model = http_json("GET", f"{base}/model?device_id={device_id}")
+    if status == 403:
+        print(f"[{device_id}] {model.get('reason')} — "
+              f"approve this device in {base}/admin, then rerun")
+        return False
+
+    rnd, cfg_v, cfg = model["round"], model["config_version"], model["config"]
+    data, noise = make_private_data(device_id, cfg["dataset"])
     mlp = Mlp(model["weights"])
     acc_before = mlp.accuracy(data)
 
-    mlp.train(data, LOCAL_EPOCHS, LEARNING_RATE)
-    acc_local = mlp.accuracy(data)
-    print(f"[{device_id}] round {rnd}: global acc {acc_before:.2%} "
-          f"-> trained local acc {acc_local:.2%}, sending weights")
+    mlp.train(data, cfg["epochs"], cfg["lr"])
+    print(f"[{device_id}] round {rnd} (cfg v{cfg_v}, {cfg['dataset']}, "
+          f"H={cfg['hidden']}, n={len(data)}): global acc {acc_before:.2%} "
+          f"-> local acc {mlp.accuracy(data):.2%}")
 
     status, resp = http_json("POST", f"{base}/update", {
-        "device_id": device_id, "round": rnd,
+        "device_id": device_id, "round": rnd, "config_version": cfg_v,
         "weights": mlp.to_dict(), "num_samples": len(data),
     })
-    if status == 409:
-        print(f"[{device_id}] stale round, refetching")
-        return
+    if status != 200:
+        print(f"[{device_id}] update rejected: {resp.get('reason')}")
+        return False
 
-    while True:  # poll until the server aggregates the round
+    while True:
         time.sleep(1)
-        _, model = http_json("GET", f"{base}/model")
+        status, model = http_json("GET", f"{base}/model?device_id={device_id}")
+        if status != 200:
+            continue
+        if model["config_version"] != cfg_v:
+            print(f"[{device_id}] config changed mid-round")
+            return False
         if model["round"] > rnd:
-            global_mlp = Mlp(model["weights"])
-            print(f"[{device_id}] round {rnd} done -> global model "
-                  f"local acc {global_mlp.accuracy(data):.2%}")
-            return
+            g = Mlp(model["weights"])
+            print(f"[{device_id}] round {rnd} done -> global acc "
+                  f"{g.accuracy(data):.2%}  {g.norm_line()}")
+            return True
 
 
 if __name__ == "__main__":
     device_id = sys.argv[1] if len(sys.argv) > 1 else "phoneA"
     base = (sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:8000").rstrip("/")
     rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 1
-    data, noise = make_private_data(device_id)
-    print(f"[{device_id}] private data: {len(data)} samples, noise sd={noise:.2f}")
     for _ in range(rounds):
-        run_round(base, device_id, data)
+        if not run_round(base, device_id):
+            break

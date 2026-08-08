@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M_Fed — Experiment Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1117; --card: #181b24; --line: #2a2f3d;
+    --text: #d8dce6; --dim: #8891a5; --accent: #f0a832;
+    --good: #4cc38a; --bad: #e5534b; --info: #58a6ff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 14px/1.5 "SF Mono", Menlo, Consolas, monospace;
+    padding: 20px; max-width: 1100px; margin: 0 auto;
+  }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--dim); margin-bottom: 20px; font-size: 12px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: 10px; padding: 16px;
+  }
+  .card h2 {
+    font-size: 13px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--accent); margin-bottom: 12px;
+  }
+  .wide { grid-column: 1 / -1; }
+  label { display: block; color: var(--dim); font-size: 12px; margin: 8px 0 2px; }
+  input, select {
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px;
+    font: inherit;
+  }
+  button {
+    background: var(--accent); color: #14161c; border: 0; border-radius: 6px;
+    padding: 8px 14px; font: inherit; font-weight: 700; cursor: pointer;
+    margin-top: 12px;
+  }
+  button.small { padding: 3px 10px; font-size: 12px; margin: 0 2px; }
+  button.ghost { background: transparent; color: var(--dim); border: 1px solid var(--line); }
+  button.danger { background: var(--bad); color: #fff; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 400; }
+  .status-approved { color: var(--good); }
+  .status-pending  { color: var(--accent); }
+  .status-blocked  { color: var(--bad); }
+  .big { font-size: 26px; font-weight: 700; }
+  .stat { display: inline-block; margin-right: 28px; }
+  .stat .k { color: var(--dim); font-size: 11px; display: block; }
+  .wtable { border-collapse: collapse; margin: 6px 0 14px; }
+  .wtable td {
+    border: 1px solid var(--line); padding: 2px 6px; font-size: 10.5px;
+    text-align: right; min-width: 46px;
+  }
+  .wtable-wrap { overflow-x: auto; }
+  .muted { color: var(--dim); font-size: 12px; }
+  .flash { animation: flash 0.6s; }
+  @keyframes flash { 0% { background: #2c3a55; } 100% { background: transparent; } }
+</style>
+</head>
+<body>
+  <h1>M_Fed <span>experiment dashboard</span></h1>
+  <div class="sub">The server owns the experiment — architecture, hyperparameters,
+    dataset recipe, device admission. It never sees any device's data,
+    only trained weights.</div>
+
+  <div class="card wide" id="statusCard">
+    <span class="stat"><span class="k">ROUND</span><span class="big" id="round">–</span></span>
+    <span class="stat"><span class="k">CONFIG VERSION</span><span class="big" id="cfgv">–</span></span>
+    <span class="stat"><span class="k">WAITING FOR</span><span class="big" id="waiting">–</span></span>
+    <span class="stat"><span class="k">SUBMITTED THIS ROUND</span><span id="submitted" style="font-size:15px">–</span></span>
+  </div>
+
+  <div class="grid" style="margin-top:16px">
+    <div class="card">
+      <h2>Experiment config</h2>
+      <label>Model</label>
+      <select id="model" disabled><option>MLP (2 → H → 2, softmax + cross-entropy)</option></select>
+      <label>Hidden layer size H (2–64)</label>
+      <input id="hidden" type="number" min="2" max="64">
+      <label>Local epochs per round (1–2000)</label>
+      <input id="epochs" type="number" min="1" max="2000">
+      <label>Learning rate (0.001–2.0)</label>
+      <input id="lr" type="number" step="0.01" min="0.001" max="2">
+      <label>Dataset recipe (devices generate it locally — the server never sees the points)</label>
+      <select id="dataset"></select>
+      <label>Min clients per round (1–10)</label>
+      <input id="min_clients" type="number" min="1" max="10">
+      <button onclick="applyConfig()">Apply config (re-initializes model, round 1)</button>
+      <button class="ghost" onclick="resetTraining()">Reset training only</button>
+      <div class="muted" id="cfgMsg" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <h2>Devices</h2>
+      <table id="devices">
+        <thead><tr><th>device</th><th>status</th><th>rounds</th><th>seen</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="muted" style="margin-top:10px">New devices appear here as
+        <span class="status-pending">pending</span> the first time they contact
+        the server. Only <span class="status-approved">approved</span> devices
+        can fetch the model or submit weights.</div>
+    </div>
+
+    <div class="card wide">
+      <h2>Global weights — <span id="wtitle">current</span>
+        <button class="small ghost" onclick="toggleWeights()" id="wtoggle">show previous round</button>
+      </h2>
+      <div class="muted" id="normline"></div>
+      <div id="wtables" class="wtable-wrap"></div>
+    </div>
+
+    <div class="card wide">
+      <h2>Round history</h2>
+      <table id="history">
+        <thead><tr><th>round</th><th>clients (samples)</th><th>|W1|</th><th>|b1|</th><th>|W2|</th><th>|b2|</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+let S = null;          // last state from the server
+let showPrev = false;  // weights panel: current vs previous round
+
+// carry the ?pw= login (if used) through to every API call
+const PW = new URLSearchParams(location.search).get("pw");
+
+async function api(path, body) {
+  if (PW) path += (path.includes("?") ? "&" : "?") + "pw=" + encodeURIComponent(PW);
+  const opts = body
+    ? { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body) }
+    : {};
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+function colorFor(v, maxAbs) {
+  // blue = negative, red = positive, intensity = |value| / max|value|
+  const t = Math.min(1, Math.abs(v) / (maxAbs || 1));
+  const a = (0.08 + 0.6 * t).toFixed(2);
+  return v >= 0 ? `rgba(229,83,75,${a})` : `rgba(88,166,255,${a})`;
+}
+
+function weightTable(name, rows) {
+  const flat = rows.flat();
+  const maxAbs = Math.max(...flat.map(Math.abs));
+  let html = `<div class="muted">${name} (${rows.length}×${rows[0].length})</div><table class="wtable">`;
+  for (const row of rows) {
+    html += "<tr>" + row.map(v =>
+      `<td style="background:${colorFor(v, maxAbs)}">${v.toFixed(3)}</td>`).join("") + "</tr>";
+  }
+  return html + "</table>";
+}
+
+function renderWeights() {
+  const w = showPrev ? S.prev_weights : S.weights;
+  const norms = showPrev ? S.prev_norms : S.norms;
+  document.getElementById("wtitle").textContent =
+    showPrev ? "previous round" : "current";
+  document.getElementById("wtoggle").textContent =
+    showPrev ? "show current" : "show previous round";
+  if (!w) {
+    document.getElementById("wtables").innerHTML =
+      '<div class="muted">no previous round yet</div>';
+    document.getElementById("normline").textContent = "";
+    return;
+  }
+  document.getElementById("normline").textContent =
+    `|W1|=${norms.W1}  |b1|=${norms.b1}  |W2|=${norms.W2}  |b2|=${norms.b2}`;
+  // W2 is H×2 — transpose to 2×H so wide hidden layers read horizontally.
+  const w2t = [w.W2.map(r => r[0]), w.W2.map(r => r[1])];
+  document.getElementById("wtables").innerHTML =
+    weightTable("W1  (input → hidden)", w.W1) +
+    weightTable("b1  (hidden bias)", [w.b1]) +
+    weightTable("W2ᵀ (hidden → output, transposed)", w2t) +
+    weightTable("b2  (output bias)", [w.b2]);
+}
+
+function render() {
+  document.getElementById("round").textContent = S.round;
+  document.getElementById("cfgv").textContent = "v" + S.config_version;
+  const got = Object.keys(S.submitted_this_round).length;
+  document.getElementById("waiting").textContent =
+    Math.max(0, S.config.min_clients - got);
+  document.getElementById("submitted").textContent =
+    got ? Object.entries(S.submitted_this_round)
+            .map(([d, n]) => `${d} (n=${n})`).join(", ")
+        : "nobody yet";
+
+  // config inputs: only fill when the user isn't mid-edit
+  for (const key of ["hidden", "epochs", "lr", "min_clients"]) {
+    const el = document.getElementById(key);
+    if (document.activeElement !== el && el.dataset.cfgv != S.config_version) {
+      el.value = S.config[key];
+      el.dataset.cfgv = S.config_version;
+    }
+  }
+  const ds = document.getElementById("dataset");
+  if (ds.options.length === 0) {
+    for (const d of S.datasets) ds.add(new Option(d, d));
+  }
+  if (document.activeElement !== ds && ds.dataset.cfgv != S.config_version) {
+    ds.value = S.config.dataset;
+    ds.dataset.cfgv = S.config_version;
+  }
+
+  // Coarse "seen" buckets + skip-if-unchanged rendering: rebuilding the
+  // table every refresh would yank the approve/block buttons out from
+  // under a click that's in progress.
+  const seenBucket = s => s < 30 ? "just now" : s < 120 ? "<2m ago"
+                        : s < 3600 ? Math.round(s / 60) + "m ago" : ">1h ago";
+  const tbody = document.querySelector("#devices tbody");
+  const devKey = JSON.stringify(Object.entries(S.devices).map(([id, d]) =>
+    [id, d.status, d.rounds, seenBucket(d.last_seen_ago)]));
+  if (tbody.dataset.key !== devKey) {
+    tbody.dataset.key = devKey;
+    tbody.innerHTML = "";
+    for (const [id, d] of Object.entries(S.devices)) {
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        `<td>${id}</td><td class="status-${d.status}">${d.status}</td>` +
+        `<td>${d.rounds}</td><td>${seenBucket(d.last_seen_ago)}</td><td></td>`;
+      const cell = tr.lastElementChild;
+      const mk = (label, action, cls) => {
+        const b = document.createElement("button");
+        b.className = "small " + cls; b.textContent = label;
+        b.onclick = async () => { await api("/admin/api/device", { device_id: id, action }); refresh(); };
+        cell.appendChild(b);
+      };
+      if (d.status !== "approved") mk("approve", "approve", "");
+      if (d.status !== "blocked") mk("block", "block", "danger");
+      mk("✕", "delete", "ghost");
+      tbody.appendChild(tr);
+    }
+  }
+
+  const hist = document.querySelector("#history tbody");
+  hist.innerHTML = "";
+  for (const h of [...S.history].reverse()) {
+    const clients = Object.entries(h.clients).map(([d, n]) => `${d} (${n})`).join(", ");
+    hist.insertAdjacentHTML("beforeend",
+      `<tr><td>${h.round}</td><td>${clients}</td><td>${h.norms.W1}</td>` +
+      `<td>${h.norms.b1}</td><td>${h.norms.W2}</td><td>${h.norms.b2}</td></tr>`);
+  }
+
+  renderWeights();
+}
+
+async function refresh() {
+  try {
+    S = await api("/admin/api/state");
+    render();
+  } catch (e) { /* transient network error — next tick will retry */ }
+}
+
+async function applyConfig() {
+  const body = {
+    hidden: +document.getElementById("hidden").value,
+    epochs: +document.getElementById("epochs").value,
+    lr: +document.getElementById("lr").value,
+    dataset: document.getElementById("dataset").value,
+    min_clients: +document.getElementById("min_clients").value,
+  };
+  const r = await api("/admin/api/config", body);
+  document.getElementById("cfgMsg").textContent = r.ok
+    ? `applied — config v${r.config_version}, model re-initialized, round 1`
+    : `rejected: ${r.reason}`;
+  document.getElementById("statusCard").classList.remove("flash");
+  void document.getElementById("statusCard").offsetWidth;
+  document.getElementById("statusCard").classList.add("flash");
+  refresh();
+}
+
+async function resetTraining() {
+  await api("/admin/api/reset", {});
+  document.getElementById("cfgMsg").textContent = "training reset — fresh weights, round 1";
+  refresh();
+}
+
+function toggleWeights() { showPrev = !showPrev; renderWeights(); }
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

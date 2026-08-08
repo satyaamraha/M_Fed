@@ -73,6 +73,29 @@ Caveats for a public deployment: no auth (anyone with the URL can submit
 weights or reset) and in-memory state (a redeploy/restart loses the round).
 Fine for a demo; add a shared-secret header + a database if it ever matters.
 
+## v3: server-side experiment dashboard
+
+`/admin` (password: `$ADMIN_PASSWORD` env, default `madhu`; open as
+`/admin?pw=<password>` or via HTTP Basic auth) gives the experiment owner:
+
+- **Model & training config** — hidden layer size H (2-64), local epochs,
+  learning rate, dataset recipe, min clients per round. Applying a config
+  re-initializes the global model and restarts at round 1; devices pick
+  everything up automatically on their next fetch (nothing is hardcoded in
+  the app any more).
+- **Dataset recipes** — `blobs`, `moons`, `xor`; the server only names the
+  recipe, every device GENERATES its own data locally (still non-IID via
+  device-id-seeded noise/count). Raw data never reaches the server.
+- **Device admission** — new devices appear as *pending* on first contact;
+  only *approved* devices can fetch the model or submit weights; *block*
+  works too. The app shows "awaiting admin approval" until approved.
+- **Weights viewer** — current global weights as color-coded tables
+  (red +, blue −), with a toggle to the previous round's weights.
+- **Round history** — who participated, sample counts, per-layer norms.
+
+Config changes are versioned; a device that trained under an old config
+gets a 409 and refetches, so mid-round changes can't mix architectures.
+
 ## Version history
 
 - **v2.0** — real FedAvg: KNN replaced with the 2-16-2 MLP; server

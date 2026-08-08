@@ -1,8 +1,10 @@
 package com.madhurima.m_fed
 
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.ln
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -28,7 +30,7 @@ class Prng(seed: Long) {
         var u1 = nextDouble()
         if (u1 < 1e-12) u1 = 1e-12 // guard log(0)
         val u2 = nextDouble()
-        return sqrt(-2.0 * ln(u1)) * cos(2.0 * Math.PI * u2)
+        return sqrt(-2.0 * ln(u1)) * cos(2.0 * PI * u2)
     }
 }
 
@@ -37,24 +39,46 @@ data class Sample(val x: Double, val y: Double, val label: Int)
 
 object DataGen {
     /**
-     * Each phone's "private data": two Gaussian classes at (2,2) and (6,6).
-     * Noise level and sample count derive from the device id, so different
-     * phones get different (non-IID) data — clean clusters favour a small k,
-     * overlapping clusters a larger one.
+     * The DATASET RECIPE COMES FROM THE SERVER CONFIG; the data itself is
+     * generated here on-device and never leaves it. Noise level and sample
+     * count derive from the device id, so devices differ (non-IID).
+     *
+     * PRNG draw order per sample is part of the protocol (Python parity):
+     *   blobs: gauss, gauss
+     *   moons: nextDouble, gauss, gauss
+     *   xor:   nextDouble, nextDouble, gauss, gauss
      */
-    fun makePrivateData(deviceId: String): Pair<List<Sample>, Double> {
+    fun makePrivateData(deviceId: String, dataset: String): Pair<List<Sample>, Double> {
         val h = abs(deviceId.hashCode().toLong())
         val noise = 0.7 + (h % 100) / 100.0 * 1.5 // sd in [0.7, 2.2)
         val n = (60 + h % 80).toInt()             // 60..139 samples
         val rng = Prng(h)
         val data = ArrayList<Sample>(n)
+
         for (i in 0 until n) {
-            val label = i % 2
-            val cx = if (label == 0) 2.0 else 6.0
-            val cy = if (label == 0) 2.0 else 6.0
-            val x = cx + rng.gauss() * noise
-            val y = cy + rng.gauss() * noise
-            data.add(Sample(x, y, label))
+            when (dataset) {
+                "moons" -> { // two interleaved half-circles
+                    val label = i % 2
+                    val t = rng.nextDouble() * PI
+                    val cx = if (label == 0) 3.0 + 2.4 * cos(t) else 5.0 - 2.4 * cos(t)
+                    val cy = if (label == 0) 3.0 + 2.0 * sin(t) else 4.6 - 2.0 * sin(t)
+                    data.add(Sample(cx + rng.gauss() * noise * 0.35,
+                                    cy + rng.gauss() * noise * 0.35, label))
+                }
+                "xor" -> { // label by quadrant, XOR pattern
+                    val u = rng.nextDouble() * 2 - 1
+                    val v = rng.nextDouble() * 2 - 1
+                    val label = if ((u > 0) != (v > 0)) 1 else 0
+                    data.add(Sample(4.0 + 2.6 * u + rng.gauss() * noise * 0.25,
+                                    4.0 + 2.6 * v + rng.gauss() * noise * 0.25, label))
+                }
+                else -> { // "blobs": two Gaussian clusters at (2,2) / (6,6)
+                    val label = i % 2
+                    val c = if (label == 0) 2.0 else 6.0
+                    data.add(Sample(c + rng.gauss() * noise,
+                                    c + rng.gauss() * noise, label))
+                }
+            }
         }
         return Pair(data, noise)
     }

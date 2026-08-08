@@ -6,5 +6,5 @@
     <string name="device_id_hint">phoneA</string>
     <string name="run_round">Run federated round</string>
     <string name="status">Status</string>
-    <string name="regen">Regen data</string>
+    <string name="weights">Weights</string>
 </resources>

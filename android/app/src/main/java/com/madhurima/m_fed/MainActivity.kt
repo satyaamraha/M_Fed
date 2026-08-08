@@ -25,15 +25,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logScroll: ScrollView
     private lateinit var runButton: Button
     private lateinit var statusButton: Button
-
-    private var data: List<Sample> = emptyList()
-    private var currentDeviceId = ""
-
-    companion object {
-        // Local training config — same values as simulate_client.py.
-        const val LOCAL_EPOCHS = 200
-        const val LEARNING_RATE = 0.3
-    }
+    private lateinit var weightsButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,88 +38,116 @@ class MainActivity : AppCompatActivity() {
         logScroll = findViewById(R.id.log_scroll)
         runButton = findViewById(R.id.run_button)
         statusButton = findViewById(R.id.status_button)
+        weightsButton = findViewById(R.id.weights_button)
 
-        // Restore last-used server URL / device id (edit device id to "phoneB"
-        // on the second phone — that's the only per-phone setup needed).
         val prefs = getSharedPreferences("m_fed", MODE_PRIVATE)
         serverUrlInput.setText(prefs.getString("server_url", "http://192.168.1.100:8000"))
         deviceIdInput.setText(prefs.getString("device_id", "phoneA"))
 
-        regenerateData()
+        log("model, dataset and training settings come from the server —")
+        log("configure them in the server's /admin dashboard")
 
-        findViewById<Button>(R.id.regen_button).setOnClickListener { regenerateData() }
         runButton.setOnClickListener { runFederatedRound() }
-        statusButton.setOnClickListener { fetchServerStatus() }
+        statusButton.setOnClickListener { fetchModelInfo(dumpWeights = false) }
+        weightsButton.setOnClickListener { fetchModelInfo(dumpWeights = true) }
     }
 
-    /** (Re)build this phone's private dataset from the current device id. */
-    @SuppressLint("SetTextI18n")
-    private fun regenerateData() {
-        currentDeviceId = deviceIdInput.text.toString().trim().ifEmpty { "phoneA" }
-        val (d, noise) = DataGen.makePrivateData(currentDeviceId)
-        data = d
-        dataInfo.text = "Private data for \"$currentDeviceId\": ${d.size} samples, " +
-                "noise sd=%.2f".format(noise)
-        log("dataset regenerated: ${d.size} samples (noise sd=%.2f)".format(noise))
-    }
+    private fun deviceId() = deviceIdInput.text.toString().trim().ifEmpty { "phoneA" }
+    private fun baseUrl() = serverUrlInput.text.toString().trim().trimEnd('/')
 
-    private fun savePrefs(baseUrl: String) {
+    private fun savePrefs() {
         getSharedPreferences("m_fed", MODE_PRIVATE).edit()
-            .putString("server_url", baseUrl)
-            .putString("device_id", currentDeviceId)
+            .putString("server_url", baseUrl())
+            .putString("device_id", deviceId())
             .apply()
     }
 
-    /** One FedAvg round: fetch weights -> local training -> send weights -> poll. */
+    /** Build this device's private dataset per the server-chosen recipe. */
+    @SuppressLint("SetTextI18n")
+    private fun makeData(dataset: String): List<Sample> {
+        val id = deviceId()
+        val (data, noise) = DataGen.makePrivateData(id, dataset)
+        runOnUiThread {
+            dataInfo.text = "Private data for \"$id\": ${data.size} samples, " +
+                    "dataset=$dataset, noise sd=%.2f".format(noise)
+        }
+        return data
+    }
+
+    /**
+     * One FedAvg round, fully server-configured: fetch model+config ->
+     * generate local data per the config's dataset -> train with the
+     * config's epochs/lr -> submit weights -> poll for the aggregate.
+     */
     private fun runFederatedRound() {
-        regenerateData() // pick up any device-id edit before the round
-        val baseUrl = serverUrlInput.text.toString().trim().trimEnd('/')
-        val localData = data
-        savePrefs(baseUrl)
+        savePrefs()
         setBusy(true)
 
         Thread {
             try {
-                // 1. current global model (full weight set)
-                val model = httpJson("GET", "$baseUrl/model")
+                // 1. global model + experiment config
+                val (code, model) = httpJsonWithCode(
+                    "GET", "${baseUrl()}/model?device_id=${deviceId()}")
+                if (handleGateError(code, model)) return@Thread
+
                 val round = model.getInt("round")
+                val cfgV = model.getInt("config_version")
+                val cfg = model.getJSONObject("config")
+                val epochs = cfg.getInt("epochs")
+                val lr = cfg.getDouble("lr")
+                val dataset = cfg.getString("dataset")
+                log("round $round (config v$cfgV): dataset=$dataset " +
+                        "hidden=${cfg.getInt("hidden")} epochs=$epochs lr=$lr")
+
+                // 2. local data per the server's recipe
+                val data = makeData(dataset)
+
+                // 3. incoming global weights
                 val mlp = Mlp.fromJson(model.getJSONObject("weights"))
-                log("round $round: got global weights  " +
-                        "(local acc ${pct(mlp.accuracy(localData))})")
+                log("global  ${mlp.normLine()}")
+                log("global model local acc: ${pct(mlp.accuracy(data))}")
 
-                // 2. train the net on this phone's private data
-                mlp.train(localData, LOCAL_EPOCHS, LEARNING_RATE)
-                log("trained $LOCAL_EPOCHS epochs -> local acc " +
-                        "${pct(mlp.accuracy(localData))} " +
-                        "(loss %.4f) -> sending weights".format(mlp.loss(localData)))
+                // 4. local training
+                mlp.train(data, epochs, lr)
+                log("trained ${mlp.normLine()}")
+                log("after $epochs epochs local acc: ${pct(mlp.accuracy(data))} " +
+                        "(loss %.4f)".format(mlp.loss(data)))
 
-                // 3. submit the trained weights
+                // 5. submit
                 val body = JSONObject()
-                    .put("device_id", currentDeviceId)
+                    .put("device_id", deviceId())
                     .put("round", round)
+                    .put("config_version", cfgV)
                     .put("weights", mlp.toJson())
-                    .put("num_samples", localData.size)
-                val (code, resp) = httpJsonWithCode("POST", "$baseUrl/update", body)
-                if (code == 409) {
-                    log("server moved on (round ${resp.optInt("current_round")}); " +
-                            "tap Run again")
+                    .put("num_samples", data.size)
+                val (upCode, upResp) = httpJsonWithCode("POST", "${baseUrl()}/update", body)
+                if (handleGateError(upCode, upResp)) return@Thread
+                if (upCode == 409) {
+                    log("server moved on (${upResp.optString("reason")}); tap Run again")
                     return@Thread
                 }
 
-                // 4. poll until the server has averaged everyone's weights
-                log("waiting for the other phone…")
+                // 6. poll until the server has averaged everyone's weights
+                log("waiting for the other device(s)…")
                 val deadline = System.currentTimeMillis() + 180_000
                 while (System.currentTimeMillis() < deadline) {
                     Thread.sleep(1500)
-                    val m = httpJson("GET", "$baseUrl/model")
+                    val (c, m) = httpJsonWithCode(
+                        "GET", "${baseUrl()}/model?device_id=${deviceId()}")
+                    if (c !in 200..299) continue
+                    if (m.getInt("config_version") != cfgV) {
+                        log("admin changed the config mid-round — tap Run again")
+                        return@Thread
+                    }
                     if (m.getInt("round") > round) {
-                        val globalMlp = Mlp.fromJson(m.getJSONObject("weights"))
-                        log("✔ round $round aggregated -> global model " +
-                                "local acc ${pct(globalMlp.accuracy(localData))}")
+                        val g = Mlp.fromJson(m.getJSONObject("weights"))
+                        log("✔ round $round aggregated")
+                        log("new global ${g.normLine()}")
+                        log("new global model local acc: ${pct(g.accuracy(data))}")
                         return@Thread
                     }
                 }
-                log("timed out waiting for aggregation (did the other phone run?)")
+                log("timed out waiting for aggregation (did the other device run?)")
             } catch (e: Exception) {
                 log("ERROR: ${e.message ?: e.toString()}")
             } finally {
@@ -136,16 +156,23 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun fetchServerStatus() {
-        val baseUrl = serverUrlInput.text.toString().trim().trimEnd('/')
+    /** Status button: config + round summary. Weights button: full dump. */
+    private fun fetchModelInfo(dumpWeights: Boolean) {
+        savePrefs()
         setBusy(true)
         Thread {
             try {
-                val s = httpJson("GET", "$baseUrl/status")
-                log("server: round=${s.getInt("round")} " +
-                        "|w|=${s.getDouble("weight_norm")} " +
-                        "waiting_for=${s.getInt("waiting_for")} " +
-                        "submitted=${s.getJSONObject("submitted_this_round")}")
+                val (code, m) = httpJsonWithCode(
+                    "GET", "${baseUrl()}/model?device_id=${deviceId()}")
+                if (handleGateError(code, m)) return@Thread
+                val cfg = m.getJSONObject("config")
+                log("server: round=${m.getInt("round")} config v${m.getInt("config_version")} " +
+                        "dataset=${cfg.getString("dataset")} hidden=${cfg.getInt("hidden")} " +
+                        "epochs=${cfg.getInt("epochs")} lr=${cfg.getDouble("lr")} " +
+                        "min_clients=${cfg.getInt("min_clients")}")
+                val mlp = Mlp.fromJson(m.getJSONObject("weights"))
+                log("global ${mlp.normLine()}")
+                if (dumpWeights) log("current global weights:\n${mlp.dump()}")
             } catch (e: Exception) {
                 log("ERROR: ${e.message ?: e.toString()}")
             } finally {
@@ -154,13 +181,26 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    // ------------------------------------------------------------ http ----
-
-    private fun httpJson(method: String, url: String, body: JSONObject? = null): JSONObject {
-        val (code, json) = httpJsonWithCode(method, url, body)
-        if (code !in 200..299) throw RuntimeException("HTTP $code: $json")
-        return json
+    /** True (and logs why) when the server refused us — not approved yet. */
+    private fun handleGateError(code: Int, resp: JSONObject): Boolean {
+        if (code == 403) {
+            val reason = resp.optString("reason")
+            log(if (reason == "blocked") {
+                "✗ this device is BLOCKED on the server"
+            } else {
+                "⏳ awaiting admin approval — approve \"${deviceId()}\" in the " +
+                        "server's /admin dashboard, then tap again"
+            })
+            return true
+        }
+        if (code !in 200..299 && code != 409) {
+            log("ERROR: HTTP $code: $resp")
+            return true
+        }
+        return false
     }
+
+    // ------------------------------------------------------------ http ----
 
     private fun httpJsonWithCode(
         method: String, url: String, body: JSONObject? = null,
@@ -190,6 +230,7 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             runButton.isEnabled = !busy
             statusButton.isEnabled = !busy
+            weightsButton.isEnabled = !busy
         }
     }
 

@@ -65,11 +65,11 @@
             android:text="@string/status" />
 
         <Button
-            android:id="@+id/regen_button"
+            android:id="@+id/weights_button"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
-            android:text="@string/regen" />
+            android:text="@string/weights" />
     </LinearLayout>
 
     <ScrollView
