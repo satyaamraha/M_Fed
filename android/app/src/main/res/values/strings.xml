@@ -29,5 +29,10 @@
     <string name="status">Status</string>
     <string name="weights">Weights</string>
 
-    <string name="card_log">Activity log</string>
+    <string name="card_rounds">Training rounds</string>
+    <string name="rounds_empty">No rounds yet — tap \u201CRun federated round\u201D on every participating device.</string>
+    <string name="idle">Ready.</string>
+    <string name="card_log">Developer log</string>
+    <string name="show">show</string>
+    <string name="hide">hide</string>
 </resources>

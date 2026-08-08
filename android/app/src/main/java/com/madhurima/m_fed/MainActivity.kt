@@ -42,6 +42,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var connectButton: Button
     private lateinit var userControls: View
     private lateinit var synthHint: View
+    private lateinit var roundsContainer: android.widget.LinearLayout
+    private lateinit var roundsEmpty: TextView
+    private lateinit var logToggle: Button
 
     /** User-provided points (CSV or manual); persisted in app storage. */
     private val userData = ArrayList<Sample>()
@@ -71,6 +74,14 @@ class MainActivity : AppCompatActivity() {
         connectButton = findViewById(R.id.connect_button)
         userControls = findViewById(R.id.user_controls)
         synthHint = findViewById(R.id.synth_hint)
+        roundsContainer = findViewById(R.id.rounds_container)
+        roundsEmpty = findViewById(R.id.rounds_empty)
+        logToggle = findViewById(R.id.log_toggle)
+        logToggle.setOnClickListener {
+            val showing = logScroll.visibility == View.VISIBLE
+            logScroll.visibility = if (showing) View.GONE else View.VISIBLE
+            logToggle.text = getString(if (showing) R.string.show else R.string.hide)
+        }
 
         val prefs = getSharedPreferences("m_fed", MODE_PRIVATE)
         serverUrlInput.setText(prefs.getString("server_url", DEFAULT_SERVER))
@@ -276,9 +287,10 @@ class MainActivity : AppCompatActivity() {
 
         Thread {
             try {
+                setStats("Fetching the global model\u2026")
                 val (code, model) = httpJsonWithCode(
                     "GET", "${baseUrl()}/model?device_id=${deviceId()}")
-                if (handleGateError(code, model)) return@Thread
+                if (handleGateError(code, model)) { setStats("Ready.") ; return@Thread }
 
                 val round = model.getInt("round")
                 val cfgV = model.getInt("config_version")
@@ -305,10 +317,12 @@ class MainActivity : AppCompatActivity() {
                 val accBefore = mlp.accuracy(data)
                 log("global  ${mlp.normLine()}")
 
+                setStats("Training locally: $epochs epochs on ${data.size} points\u2026")
                 mlp.train(data, epochs, lr)
                 val accLocal = mlp.accuracy(data)
                 log("trained ${mlp.normLine()}")
 
+                setStats("Sending your trained weights (never your data)\u2026")
                 val body = JSONObject()
                     .put("device_id", deviceId())
                     .put("round", round)
@@ -323,6 +337,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 log("waiting for the other device(s)…")
+                setStats("Waiting for the other devices to submit\u2026")
                 val deadline = System.currentTimeMillis() + 180_000
                 while (System.currentTimeMillis() < deadline) {
                     Thread.sleep(1500)
@@ -338,15 +353,17 @@ class MainActivity : AppCompatActivity() {
                         lastGlobalModel = g
                         val accGlobal = g.accuracy(data)
                         log("✔ round $round aggregated — new global ${g.normLine()}")
-                        setStats("Round $round · your acc with old global " +
-                                "${pct(accBefore)} → after local training " +
-                                "${pct(accLocal)} → with NEW global ${pct(accGlobal)}")
+                        setStats("Round $round complete ✓ — new global model received")
+                        addRoundCard(round, data.size,
+                                if (isUserMode()) "your data" else lastDataset,
+                                accBefore, accLocal, accGlobal)
                         setConn("✓ approved · round ${m.getInt("round")}", R.color.good)
                         runOnUiThread { refreshData() }
                         return@Thread
                     }
                 }
                 log("timed out waiting for aggregation (did the other device run?)")
+                setStats("Timed out — tap Run again once the other devices are ready")
             } catch (e: Exception) {
                 log("ERROR: ${e.message ?: e.toString()}")
             } finally {
@@ -420,6 +437,75 @@ class MainActivity : AppCompatActivity() {
         } finally {
             conn.disconnect()
         }
+    }
+
+    // ---------------------------------------------------- round cards ----
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    /** A formatted per-round entry: proper fields, newest on top. */
+    private fun addRoundCard(
+        round: Int, nPoints: Int, dataName: String,
+        accBefore: Double, accLocal: Double, accGlobal: Double,
+    ) = runOnUiThread {
+        roundsEmpty.visibility = View.GONE
+
+        val entry = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.entry_bg)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        }
+
+        // header: "Round 3 ✓" + timestamp
+        entry.addView(android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            addView(TextView(this@MainActivity).apply {
+                text = "Round $round ✓"
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink))
+                textSize = 15f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                layoutParams = android.widget.LinearLayout.LayoutParams(
+                    0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = timeFmt.format(Date())
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.dim))
+                textSize = 12f
+            })
+        })
+
+        fun fieldRow(label: String, value: String, valueColor: Int = R.color.ink) {
+            entry.addView(android.widget.LinearLayout(this).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+                setPadding(0, dp(3), 0, 0)
+                addView(TextView(this@MainActivity).apply {
+                    text = label
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.dim))
+                    textSize = 13f
+                    layoutParams = android.widget.LinearLayout.LayoutParams(
+                        0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = value
+                    setTextColor(ContextCompat.getColor(this@MainActivity, valueColor))
+                    textSize = 13f
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                })
+            })
+        }
+
+        fieldRow("Trained on", "$nPoints points ($dataName)")
+        fieldRow("Old global model accuracy", pct(accBefore))
+        fieldRow("After training on this device", pct(accLocal))
+        val improved = accGlobal >= accBefore
+        fieldRow("New global model (everyone's learning)", pct(accGlobal),
+                if (improved) R.color.good else R.color.bad)
+
+        roundsContainer.addView(entry, 0) // newest first
     }
 
     // -------------------------------------------------------------- ui ----
