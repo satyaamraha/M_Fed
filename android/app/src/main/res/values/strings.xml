@@ -1,10 +1,33 @@
 <resources>
     <string name="app_name">M_Fed</string>
-    <string name="server_url_label">Server URL (laptop LAN IP)</string>
-    <string name="server_url_hint">http://192.168.1.100:8000</string>
-    <string name="device_id_label">Device ID (phoneA / phoneB)</string>
+    <string name="not_connected">not connected</string>
+
+    <string name="card_server">Server</string>
+    <string name="server_url_label">Server URL</string>
+    <string name="server_url_hint">https://mfed-production.up.railway.app</string>
+    <string name="device_id_label">Device ID (unique per device)</string>
     <string name="device_id_hint">phoneA</string>
+    <string name="connect">Connect</string>
+
+    <string name="card_data">My private data</string>
+    <string name="source_synth">Synthetic</string>
+    <string name="source_user">My data</string>
+    <string name="synth_hint">Auto-generated on this device using the recipe chosen by the server admin. Never uploaded.</string>
+    <string name="load_csv">Load CSV file…</string>
+    <string name="clear">Clear</string>
+    <string name="csv_format_hint">CSV format: one point per line — x,y,label (x and y between 0 and 8; label 0 or 1). A header line is skipped automatically.</string>
+    <string name="add_point_label">Or add points manually</string>
+    <string name="hint_x">x</string>
+    <string name="hint_y">y</string>
+    <string name="label0">0</string>
+    <string name="label1">1</string>
+    <string name="add">Add</string>
+    <string name="plot_hint">Dots: your data (blue = class 0, red = class 1). Shaded regions: the global model\'s current prediction — learned from every device, without your data ever leaving this one.</string>
+
+    <string name="card_training">Federated training</string>
     <string name="run_round">Run federated round</string>
     <string name="status">Status</string>
     <string name="weights">Weights</string>
+
+    <string name="card_log">Activity log</string>
 </resources>

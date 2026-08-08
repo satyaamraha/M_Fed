@@ -156,6 +156,31 @@ state = {
 }
 
 
+@app.get("/")
+def index():
+    """Human-friendly landing page so the bare URL isn't a 404."""
+    with lock:
+        rnd = state["round"]
+        n_dev = len(state["devices"])
+        cfg = state["config"]
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M_Fed server</title>
+<style>body{{font:15px/1.6 -apple-system,Segoe UI,Roboto,sans-serif;background:#0f1117;
+color:#d8dce6;display:flex;min-height:95vh;align-items:center;justify-content:center}}
+.card{{background:#181b24;border:1px solid #2a2f3d;border-radius:12px;padding:28px 34px;max-width:430px}}
+h1{{margin:0 0 6px;font-size:22px}}h1 b{{color:#f0a832}}.ok{{color:#4cc38a}}
+p{{margin:8px 0;color:#8891a5}}a{{color:#58a6ff}}code{{background:#0f1117;padding:1px 6px;border-radius:4px}}</style>
+</head><body><div class="card">
+<h1><b>M_Fed</b> federated learning server</h1>
+<p class="ok">&#9679; running</p>
+<p>round <b>{rnd}</b> &middot; {n_dev} device(s) registered &middot;
+model MLP 2&rarr;{cfg["hidden"]}&rarr;2 &middot; dataset <code>{cfg["dataset"]}</code></p>
+<p>Devices connect via the M_Fed Android app.<br>
+Experiment owner: open the <a href="/admin">admin dashboard</a>.</p>
+</div></body></html>"""
+
+
 # --------------------------------------------------------- device auth ----
 def _device_gate(device_id):
     """Register unknown devices as pending; return an error response unless

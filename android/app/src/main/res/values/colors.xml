@@ -1,0 +1,17 @@
+<resources>
+    <color name="bg">#F4F5FA</color>
+    <color name="card">#FFFFFF</color>
+    <color name="line">#E4E7F0</color>
+    <color name="ink">#20242E</color>
+    <color name="dim">#7A8299</color>
+    <color name="primary">#3F51B5</color>
+    <color name="primary_dark">#32408F</color>
+    <color name="accent">#F0A832</color>
+    <color name="good">#2E9E6B</color>
+    <color name="bad">#D6453D</color>
+    <color name="log_bg">#14161D</color>
+    <color name="log_text">#9CDCFE</color>
+    <!-- scatter-plot class colours (also used for the decision regions) -->
+    <color name="class0">#3F51B5</color>
+    <color name="class1">#D6453D</color>
+</resources>

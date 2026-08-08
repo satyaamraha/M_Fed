@@ -1,15 +1,20 @@
 package com.madhurima.m_fed
 
 import android.annotation.SuppressLint
+import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.RadioButton
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -18,14 +23,35 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        const val DEFAULT_SERVER = "https://mfed-production.up.railway.app"
+        const val MIN_USER_POINTS = 6 // need a few of each class to train at all
+    }
+
     private lateinit var serverUrlInput: EditText
     private lateinit var deviceIdInput: EditText
+    private lateinit var connStatus: TextView
     private lateinit var dataInfo: TextView
+    private lateinit var stats: TextView
     private lateinit var logView: TextView
     private lateinit var logScroll: ScrollView
+    private lateinit var plot: PlotView
     private lateinit var runButton: Button
     private lateinit var statusButton: Button
     private lateinit var weightsButton: Button
+    private lateinit var connectButton: Button
+    private lateinit var userControls: View
+    private lateinit var synthHint: View
+
+    /** User-provided points (CSV or manual); persisted in app storage. */
+    private val userData = ArrayList<Sample>()
+    private var lastGlobalModel: Mlp? = null
+    private var lastDataset = "blobs" // last recipe seen from the server
+
+    private val csvPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) importCsv(uri)
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,24 +59,159 @@ class MainActivity : AppCompatActivity() {
 
         serverUrlInput = findViewById(R.id.server_url)
         deviceIdInput = findViewById(R.id.device_id)
+        connStatus = findViewById(R.id.conn_status)
         dataInfo = findViewById(R.id.data_info)
+        stats = findViewById(R.id.stats)
         logView = findViewById(R.id.log_view)
         logScroll = findViewById(R.id.log_scroll)
+        plot = findViewById(R.id.plot)
         runButton = findViewById(R.id.run_button)
         statusButton = findViewById(R.id.status_button)
         weightsButton = findViewById(R.id.weights_button)
+        connectButton = findViewById(R.id.connect_button)
+        userControls = findViewById(R.id.user_controls)
+        synthHint = findViewById(R.id.synth_hint)
 
         val prefs = getSharedPreferences("m_fed", MODE_PRIVATE)
-        serverUrlInput.setText(prefs.getString("server_url", "http://192.168.1.100:8000"))
+        serverUrlInput.setText(prefs.getString("server_url", DEFAULT_SERVER))
         deviceIdInput.setText(prefs.getString("device_id", "phoneA"))
+        lastDataset = prefs.getString("last_dataset", "blobs") ?: "blobs"
 
-        log("model, dataset and training settings come from the server —")
-        log("configure them in the server's /admin dashboard")
+        loadUserData()
+        val userMode = prefs.getBoolean("user_mode", false)
+        findViewById<RadioButton>(if (userMode) R.id.source_user else R.id.source_synth)
+            .isChecked = true
+        applySourceVisibility(userMode)
 
+        findViewById<View>(R.id.source_synth).setOnClickListener { onSourceChanged(false) }
+        findViewById<View>(R.id.source_user).setOnClickListener { onSourceChanged(true) }
+        findViewById<Button>(R.id.load_csv_button).setOnClickListener {
+            csvPicker.launch(arrayOf("*/*"))
+        }
+        findViewById<Button>(R.id.clear_data_button).setOnClickListener {
+            userData.clear(); saveUserData(); refreshData()
+            log("my-data cleared")
+        }
+        findViewById<Button>(R.id.add_point_button).setOnClickListener { addManualPoint() }
+
+        connectButton.setOnClickListener { connect() }
         runButton.setOnClickListener { runFederatedRound() }
         statusButton.setOnClickListener { fetchModelInfo(dumpWeights = false) }
         weightsButton.setOnClickListener { fetchModelInfo(dumpWeights = true) }
+
+        refreshData()
+        log("welcome — model & training settings come from the server admin")
     }
+
+    // ------------------------------------------------------ data source ----
+
+    private fun isUserMode() = findViewById<RadioButton>(R.id.source_user).isChecked
+
+    private fun onSourceChanged(userMode: Boolean) {
+        getSharedPreferences("m_fed", MODE_PRIVATE).edit()
+            .putBoolean("user_mode", userMode).apply()
+        applySourceVisibility(userMode)
+        refreshData()
+    }
+
+    private fun applySourceVisibility(userMode: Boolean) {
+        userControls.visibility = if (userMode) View.VISIBLE else View.GONE
+        synthHint.visibility = if (userMode) View.GONE else View.VISIBLE
+    }
+
+    /** The dataset a round trains on, per the current source selection. */
+    private fun currentData(dataset: String): List<Sample> =
+        if (isUserMode()) userData
+        else DataGen.makePrivateData(deviceId(), dataset).first
+
+    @SuppressLint("SetTextI18n")
+    private fun refreshData() {
+        val data = currentData(lastDataset)
+        val n0 = data.count { it.label == 0 }
+        val n1 = data.size - n0
+        dataInfo.text = if (isUserMode()) {
+            if (data.isEmpty()) "No data yet — load a CSV or add points below."
+            else "Your data: ${data.size} points ($n0 × class 0, $n1 × class 1)"
+        } else {
+            "Synthetic \"$lastDataset\" for \"${deviceId()}\": ${data.size} points " +
+                    "($n0 / $n1 per class)"
+        }
+        plot.update(data, lastGlobalModel)
+    }
+
+    private fun addManualPoint() {
+        val x = findViewById<EditText>(R.id.point_x).text.toString().toDoubleOrNull()
+        val y = findViewById<EditText>(R.id.point_y).text.toString().toDoubleOrNull()
+        if (x == null || y == null) {
+            log("enter numeric x and y first"); return
+        }
+        if (x !in 0.0..8.0 || y !in 0.0..8.0) {
+            log("x and y must be between 0 and 8"); return
+        }
+        val label = if (findViewById<RadioButton>(R.id.label_1).isChecked) 1 else 0
+        userData.add(Sample(x, y, label))
+        saveUserData()
+        findViewById<EditText>(R.id.point_x).text.clear()
+        findViewById<EditText>(R.id.point_y).text.clear()
+        refreshData()
+    }
+
+    /** CSV: one "x,y,label" per line; header and bad lines are skipped. */
+    private fun importCsv(uri: Uri) {
+        try {
+            val text = contentResolver.openInputStream(uri)!!
+                .bufferedReader().use(BufferedReader::readText)
+            val imported = ArrayList<Sample>()
+            var skipped = 0
+            for (line in text.lineSequence()) {
+                val parts = line.trim().split(',', ';', '\t').map { it.trim() }
+                if (parts.size < 3) { if (line.isNotBlank()) skipped++; continue }
+                val x = parts[0].toDoubleOrNull()
+                val y = parts[1].toDoubleOrNull()
+                val label = parts[2].toIntOrNull()
+                if (x == null || y == null || label == null || label !in 0..1 ||
+                    x !in 0.0..8.0 || y !in 0.0..8.0) {
+                    skipped++; continue
+                }
+                imported.add(Sample(x, y, label))
+            }
+            if (imported.isEmpty()) {
+                log("CSV import: no valid rows found (need x,y,label — 0≤x,y≤8, label 0/1)")
+                return
+            }
+            userData.clear()
+            userData.addAll(imported)
+            saveUserData()
+            findViewById<RadioButton>(R.id.source_user).isChecked = true
+            onSourceChanged(true)
+            log("CSV import: ${imported.size} points loaded" +
+                    if (skipped > 0) ", $skipped line(s) skipped" else "")
+        } catch (e: Exception) {
+            log("CSV import failed: ${e.message}")
+        }
+    }
+
+    private fun userDataFile() = File(filesDir, "user_data.csv")
+
+    private fun saveUserData() {
+        userDataFile().writeText(
+            userData.joinToString("\n") { "${it.x},${it.y},${it.label}" })
+    }
+
+    private fun loadUserData() {
+        val f = userDataFile()
+        if (!f.exists()) return
+        for (line in f.readLines()) {
+            val p = line.split(',')
+            if (p.size == 3) {
+                val x = p[0].toDoubleOrNull(); val y = p[1].toDoubleOrNull()
+                val l = p[2].toIntOrNull()
+                if (x != null && y != null && l != null) userData.add(Sample(x, y, l))
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- network ----
 
     private fun deviceId() = deviceIdInput.text.toString().trim().ifEmpty { "phoneA" }
     private fun baseUrl() = serverUrlInput.text.toString().trim().trimEnd('/')
@@ -59,33 +220,62 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences("m_fed", MODE_PRIVATE).edit()
             .putString("server_url", baseUrl())
             .putString("device_id", deviceId())
+            .putString("last_dataset", lastDataset)
             .apply()
     }
 
-    /** Build this device's private dataset per the server-chosen recipe. */
-    @SuppressLint("SetTextI18n")
-    private fun makeData(dataset: String): List<Sample> {
-        val id = deviceId()
-        val (data, noise) = DataGen.makePrivateData(id, dataset)
-        runOnUiThread {
-            dataInfo.text = "Private data for \"$id\": ${data.size} samples, " +
-                    "dataset=$dataset, noise sd=%.2f".format(noise)
-        }
-        return data
+    /** Connect button: check reachability + approval, pull the config. */
+    private fun connect() {
+        savePrefs()
+        setBusy(true)
+        setConn("connecting…", R.color.dim)
+        Thread {
+            try {
+                val (code, m) = httpJsonWithCode(
+                    "GET", "${baseUrl()}/model?device_id=${deviceId()}")
+                when {
+                    code == 403 && m.optString("reason") == "blocked" -> {
+                        setConn("✗ blocked", R.color.bad)
+                        log("this device is BLOCKED on the server")
+                    }
+                    code == 403 -> {
+                        setConn("⏳ pending approval", R.color.accent)
+                        log("connected — waiting for the admin to approve " +
+                                "\"${deviceId()}\" in the dashboard")
+                    }
+                    code in 200..299 -> {
+                        val cfg = m.getJSONObject("config")
+                        lastDataset = cfg.getString("dataset")
+                        lastGlobalModel = Mlp.fromJson(m.getJSONObject("weights"))
+                        savePrefs()
+                        setConn("✓ approved · round ${m.getInt("round")}", R.color.good)
+                        log("connected: round ${m.getInt("round")}, " +
+                                "dataset=$lastDataset, " +
+                                "model 2→${cfg.getInt("hidden")}→2, " +
+                                "epochs=${cfg.getInt("epochs")}, lr=${cfg.getDouble("lr")}")
+                        runOnUiThread { refreshData() }
+                    }
+                    else -> {
+                        setConn("✗ error", R.color.bad)
+                        log("ERROR: HTTP $code: $m")
+                    }
+                }
+            } catch (e: Exception) {
+                setConn("✗ unreachable", R.color.bad)
+                log("ERROR: ${e.message ?: e.toString()}")
+            } finally {
+                setBusy(false)
+            }
+        }.start()
     }
 
-    /**
-     * One FedAvg round, fully server-configured: fetch model+config ->
-     * generate local data per the config's dataset -> train with the
-     * config's epochs/lr -> submit weights -> poll for the aggregate.
-     */
+    /** One FedAvg round, fully server-configured. */
     private fun runFederatedRound() {
         savePrefs()
         setBusy(true)
 
         Thread {
             try {
-                // 1. global model + experiment config
                 val (code, model) = httpJsonWithCode(
                     "GET", "${baseUrl()}/model?device_id=${deviceId()}")
                 if (handleGateError(code, model)) return@Thread
@@ -95,25 +285,30 @@ class MainActivity : AppCompatActivity() {
                 val cfg = model.getJSONObject("config")
                 val epochs = cfg.getInt("epochs")
                 val lr = cfg.getDouble("lr")
-                val dataset = cfg.getString("dataset")
-                log("round $round (config v$cfgV): dataset=$dataset " +
+                lastDataset = cfg.getString("dataset")
+                log("round $round (config v$cfgV): dataset=$lastDataset " +
                         "hidden=${cfg.getInt("hidden")} epochs=$epochs lr=$lr")
 
-                // 2. local data per the server's recipe
-                val data = makeData(dataset)
+                val data = currentData(lastDataset)
+                if (isUserMode()) {
+                    val n0 = data.count { it.label == 0 }
+                    if (data.size < MIN_USER_POINTS || n0 == 0 || n0 == data.size) {
+                        log("need at least $MIN_USER_POINTS points with BOTH classes " +
+                                "present — you have ${data.size} " +
+                                "($n0 × class 0, ${data.size - n0} × class 1)")
+                        return@Thread
+                    }
+                    log("training on YOUR data: ${data.size} points (stays on device)")
+                }
 
-                // 3. incoming global weights
                 val mlp = Mlp.fromJson(model.getJSONObject("weights"))
+                val accBefore = mlp.accuracy(data)
                 log("global  ${mlp.normLine()}")
-                log("global model local acc: ${pct(mlp.accuracy(data))}")
 
-                // 4. local training
                 mlp.train(data, epochs, lr)
+                val accLocal = mlp.accuracy(data)
                 log("trained ${mlp.normLine()}")
-                log("after $epochs epochs local acc: ${pct(mlp.accuracy(data))} " +
-                        "(loss %.4f)".format(mlp.loss(data)))
 
-                // 5. submit
                 val body = JSONObject()
                     .put("device_id", deviceId())
                     .put("round", round)
@@ -127,7 +322,6 @@ class MainActivity : AppCompatActivity() {
                     return@Thread
                 }
 
-                // 6. poll until the server has averaged everyone's weights
                 log("waiting for the other device(s)…")
                 val deadline = System.currentTimeMillis() + 180_000
                 while (System.currentTimeMillis() < deadline) {
@@ -141,9 +335,14 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (m.getInt("round") > round) {
                         val g = Mlp.fromJson(m.getJSONObject("weights"))
-                        log("✔ round $round aggregated")
-                        log("new global ${g.normLine()}")
-                        log("new global model local acc: ${pct(g.accuracy(data))}")
+                        lastGlobalModel = g
+                        val accGlobal = g.accuracy(data)
+                        log("✔ round $round aggregated — new global ${g.normLine()}")
+                        setStats("Round $round · your acc with old global " +
+                                "${pct(accBefore)} → after local training " +
+                                "${pct(accLocal)} → with NEW global ${pct(accGlobal)}")
+                        setConn("✓ approved · round ${m.getInt("round")}", R.color.good)
+                        runOnUiThread { refreshData() }
                         return@Thread
                     }
                 }
@@ -156,7 +355,6 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    /** Status button: config + round summary. Weights button: full dump. */
     private fun fetchModelInfo(dumpWeights: Boolean) {
         savePrefs()
         setBusy(true)
@@ -166,13 +364,17 @@ class MainActivity : AppCompatActivity() {
                     "GET", "${baseUrl()}/model?device_id=${deviceId()}")
                 if (handleGateError(code, m)) return@Thread
                 val cfg = m.getJSONObject("config")
+                lastDataset = cfg.getString("dataset")
                 log("server: round=${m.getInt("round")} config v${m.getInt("config_version")} " +
                         "dataset=${cfg.getString("dataset")} hidden=${cfg.getInt("hidden")} " +
                         "epochs=${cfg.getInt("epochs")} lr=${cfg.getDouble("lr")} " +
                         "min_clients=${cfg.getInt("min_clients")}")
                 val mlp = Mlp.fromJson(m.getJSONObject("weights"))
+                lastGlobalModel = mlp
                 log("global ${mlp.normLine()}")
                 if (dumpWeights) log("current global weights:\n${mlp.dump()}")
+                setConn("✓ approved · round ${m.getInt("round")}", R.color.good)
+                runOnUiThread { refreshData() }
             } catch (e: Exception) {
                 log("ERROR: ${e.message ?: e.toString()}")
             } finally {
@@ -181,16 +383,14 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    /** True (and logs why) when the server refused us — not approved yet. */
     private fun handleGateError(code: Int, resp: JSONObject): Boolean {
         if (code == 403) {
-            val reason = resp.optString("reason")
-            log(if (reason == "blocked") {
-                "✗ this device is BLOCKED on the server"
-            } else {
-                "⏳ awaiting admin approval — approve \"${deviceId()}\" in the " +
-                        "server's /admin dashboard, then tap again"
-            })
+            val blocked = resp.optString("reason") == "blocked"
+            setConn(if (blocked) "✗ blocked" else "⏳ pending approval",
+                    if (blocked) R.color.bad else R.color.accent)
+            log(if (blocked) "✗ this device is BLOCKED on the server"
+                else "⏳ awaiting admin approval — approve \"${deviceId()}\" in the " +
+                        "server dashboard, then tap again")
             return true
         }
         if (code !in 200..299 && code != 409) {
@@ -199,8 +399,6 @@ class MainActivity : AppCompatActivity() {
         }
         return false
     }
-
-    // ------------------------------------------------------------ http ----
 
     private fun httpJsonWithCode(
         method: String, url: String, body: JSONObject? = null,
@@ -231,7 +429,21 @@ class MainActivity : AppCompatActivity() {
             runButton.isEnabled = !busy
             statusButton.isEnabled = !busy
             weightsButton.isEnabled = !busy
+            connectButton.isEnabled = !busy
+            runButton.text =
+                if (busy) "Working…" else getString(R.string.run_round)
         }
+    }
+
+    private fun setConn(text: String, color: Int) {
+        runOnUiThread {
+            connStatus.text = text
+            connStatus.setTextColor(ContextCompat.getColor(this, color))
+        }
+    }
+
+    private fun setStats(text: String) {
+        runOnUiThread { stats.text = text }
     }
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
