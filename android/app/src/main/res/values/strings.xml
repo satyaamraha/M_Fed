@@ -26,8 +26,8 @@
 
     <string name="card_training">Federated training</string>
     <string name="run_round">Run federated round</string>
-    <string name="status">Status</string>
-    <string name="weights">Weights</string>
+    <string name="status">Server info</string>
+    <string name="weights">Model weights</string>
 
     <string name="card_rounds">Training rounds</string>
     <string name="rounds_empty">No rounds yet — tap \u201CRun federated round\u201D on every participating device.</string>

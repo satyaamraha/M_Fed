@@ -49,6 +49,8 @@ class MainActivity : AppCompatActivity() {
     /** User-provided points (CSV or manual); persisted in app storage. */
     private val userData = ArrayList<Sample>()
     private var lastGlobalModel: Mlp? = null
+    private var prevGlobalModel: Mlp? = null // global BEFORE the last FedAvg
+    private var lastAggRound = 0             // round the last FedAvg completed
     private var lastDataset = "blobs" // last recipe seen from the server
 
     private val csvPicker =
@@ -107,8 +109,8 @@ class MainActivity : AppCompatActivity() {
 
         connectButton.setOnClickListener { connect() }
         runButton.setOnClickListener { runFederatedRound() }
-        statusButton.setOnClickListener { fetchModelInfo(dumpWeights = false) }
-        weightsButton.setOnClickListener { fetchModelInfo(dumpWeights = true) }
+        statusButton.setOnClickListener { showServerInfo() }
+        weightsButton.setOnClickListener { showWeights() }
 
         refreshData()
         log("welcome — model & training settings come from the server admin")
@@ -314,6 +316,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val mlp = Mlp.fromJson(model.getJSONObject("weights"))
+                prevGlobalModel = Mlp.fromJson(model.getJSONObject("weights"))
                 val accBefore = mlp.accuracy(data)
                 log("global  ${mlp.normLine()}")
 
@@ -351,6 +354,7 @@ class MainActivity : AppCompatActivity() {
                     if (m.getInt("round") > round) {
                         val g = Mlp.fromJson(m.getJSONObject("weights"))
                         lastGlobalModel = g
+                        lastAggRound = round
                         val accGlobal = g.accuracy(data)
                         log("✔ round $round aggregated — new global ${g.normLine()}")
                         setStats("Round $round complete ✓ — new global model received")
@@ -372,7 +376,8 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun fetchModelInfo(dumpWeights: Boolean) {
+    /** Server info button: everything about the experiment, in a dialog. */
+    private fun showServerInfo() {
         savePrefs()
         setBusy(true)
         Thread {
@@ -382,22 +387,90 @@ class MainActivity : AppCompatActivity() {
                 if (handleGateError(code, m)) return@Thread
                 val cfg = m.getJSONObject("config")
                 lastDataset = cfg.getString("dataset")
-                log("server: round=${m.getInt("round")} config v${m.getInt("config_version")} " +
-                        "dataset=${cfg.getString("dataset")} hidden=${cfg.getInt("hidden")} " +
-                        "epochs=${cfg.getInt("epochs")} lr=${cfg.getDouble("lr")} " +
-                        "min_clients=${cfg.getInt("min_clients")}")
-                val mlp = Mlp.fromJson(m.getJSONObject("weights"))
-                lastGlobalModel = mlp
-                log("global ${mlp.normLine()}")
-                if (dumpWeights) log("current global weights:\n${mlp.dump()}")
+                lastGlobalModel = Mlp.fromJson(m.getJSONObject("weights"))
                 setConn("✓ approved · round ${m.getInt("round")}", R.color.good)
                 runOnUiThread { refreshData() }
+                showTextDialog("Server info",
+                    "Server\n${baseUrl()}\n\n" +
+                    "This device: \"${deviceId()}\" — approved ✓\n" +
+                    "Current round: ${m.getInt("round")}" +
+                    "  (config v${m.getInt("config_version")})\n\n" +
+                    "— Experiment (set by the server admin) —\n" +
+                    "Model: neural network 2 → ${cfg.getInt("hidden")} → 2\n" +
+                    "Dataset recipe: ${cfg.getString("dataset")}\n" +
+                    "Local training: ${cfg.getInt("epochs")} epochs, " +
+                    "learning rate ${cfg.getDouble("lr")}\n" +
+                    "Aggregates when ${cfg.getInt("min_clients")} device(s) submit")
             } catch (e: Exception) {
                 log("ERROR: ${e.message ?: e.toString()}")
+                setStats("Error — see developer log")
             } finally {
                 setBusy(false)
             }
         }.start()
+    }
+
+    /** Model weights button: the global weights after the last FedAvg. */
+    private fun showWeights() {
+        savePrefs()
+        setBusy(true)
+        Thread {
+            try {
+                val (code, m) = httpJsonWithCode(
+                    "GET", "${baseUrl()}/model?device_id=${deviceId()}")
+                if (handleGateError(code, m)) return@Thread
+                val g = Mlp.fromJson(m.getJSONObject("weights"))
+                lastGlobalModel = g
+                runOnUiThread { refreshData() }
+
+                val sb = StringBuilder()
+                val prev = prevGlobalModel
+                if (lastAggRound > 0 && prev != null) {
+                    sb.append("Updated by FedAvg in round $lastAggRound:\n")
+                    sb.append("before  ${prev.normLine()}\n")
+                    sb.append("after   ${g.normLine()}\n\n")
+                } else {
+                    sb.append("No aggregation on this device yet — these are " +
+                            "the server's current global weights.\n")
+                    sb.append("${g.normLine()}\n\n")
+                }
+                sb.append("Every number below was averaged from ALL devices' ")
+                sb.append("trained weights, weighted by their data sizes:\n\n")
+                sb.append(g.dump())
+                showTextDialog("Global model weights (round ${m.getInt("round")})",
+                        sb.toString(), monospace = true)
+            } catch (e: Exception) {
+                log("ERROR: ${e.message ?: e.toString()}")
+                setStats("Error — see developer log")
+            } finally {
+                setBusy(false)
+            }
+        }.start()
+    }
+
+    /** Scrollable text dialog; monospace for weight matrices. */
+    private fun showTextDialog(title: String, body: String, monospace: Boolean = false) {
+        runOnUiThread {
+            val tv = TextView(this).apply {
+                text = body
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink))
+                textSize = if (monospace) 11f else 14f
+                if (monospace) typeface = android.graphics.Typeface.MONOSPACE
+                setPadding(dp(20), dp(12), dp(20), dp(12))
+                setTextIsSelectable(true)
+                setHorizontallyScrolling(monospace)
+            }
+            val wrap = android.widget.ScrollView(this).apply {
+                addView(if (monospace)
+                    android.widget.HorizontalScrollView(this@MainActivity).apply { addView(tv) }
+                else tv)
+            }
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(wrap)
+                .setPositiveButton("Close", null)
+                .show()
+        }
     }
 
     private fun handleGateError(code: Int, resp: JSONObject): Boolean {
